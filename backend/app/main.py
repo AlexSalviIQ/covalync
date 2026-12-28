@@ -1,4 +1,6 @@
 import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
 import os
 import re
 import time
@@ -8,24 +10,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.config import settings
-from app.redis_store import MAX_FILES_PER_ROOM, ROOM_TTL_SECONDS, RoomStore
+from app.config import ABSOLUTE_MAX_FILE_SIZE_BYTES, get_plan_limits, settings
+from app.redis_store import RoomStore
 from app.security import create_room_token, verify_room_token
 from app.storage import SupabaseStorageProvider
 from app.ws_manager import ConnectionManager
 
-MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024
-
-app = FastAPI(title="Covalync API", version="1.0.0")
-
-origins = [o.strip() for o in settings.frontend_origin.split(",") if o.strip()]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+CLEANUP_INTERVAL_SECONDS = 900
+ORPHAN_FILE_MAX_AGE_SECONDS = 7200
+WS_MAX_DROPS_PER_WINDOW = 15
+WS_WINDOW_SECONDS = 10
 
 store = RoomStore(settings.upstash_redis_rest_url, settings.upstash_redis_rest_token)
 storage = SupabaseStorageProvider(
@@ -35,6 +29,45 @@ storage = SupabaseStorageProvider(
 )
 manager = ConnectionManager()
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    stop_event = asyncio.Event()
+
+    async def cleanup_loop():
+        while not stop_event.is_set():
+            try:
+                await asyncio.to_thread(
+                    storage.cleanup_expired_files,
+                    ORPHAN_FILE_MAX_AGE_SECONDS,
+                )
+            except Exception:
+                pass
+            try:
+                async with asyncio.timeout(CLEANUP_INTERVAL_SECONDS):
+                    await stop_event.wait()
+            except TimeoutError:
+                pass
+
+    task = asyncio.create_task(cleanup_loop())
+    try:
+        yield
+    finally:
+        stop_event.set()
+        await task
+
+
+app = FastAPI(title="Covalync API", version="1.1.0", lifespan=lifespan)
+
+origins = [o.strip() for o in settings.frontend_origin.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class JoinRoomRequest(BaseModel):
@@ -47,7 +80,7 @@ class LockRoomRequest(BaseModel):
 
 class UploadUrlRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=180)
-    size_bytes: int = Field(..., gt=0, le=MAX_FILE_SIZE_BYTES)
+    size_bytes: int = Field(..., gt=0, le=ABSOLUTE_MAX_FILE_SIZE_BYTES)
     content_type: str = "application/octet-stream"
 
 
@@ -82,10 +115,27 @@ async def health_check():
 
 
 @app.post("/api/rooms")
-async def create_room():
+async def create_room(request: Request):
+    ip = get_client_ip(request)
+    if await store.is_create_rate_limited(ip):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many sessions created. Try again in a few minutes.",
+        )
+
+    plan = "free"
+    limits = get_plan_limits(plan)
     owner_id = uuid.uuid4().hex
-    room = await store.create_room(owner_id)
-    token = create_room_token(settings.app_secret, room["code"], owner_id, is_owner=True)
+    room = await store.create_room(owner_id, plan=plan)
+    await store.record_room_create(ip)
+
+    token = create_room_token(
+        settings.app_secret,
+        room["code"],
+        owner_id,
+        is_owner=True,
+        ttl=limits.max_lifetime_seconds,
+    )
     return {
         "code": room["code"],
         "token": token,
@@ -93,6 +143,8 @@ async def create_room():
         "is_owner": True,
         "locked": room["locked"],
         "expires_at": room["expires_at"],
+        "max_expires_at": room["max_expires_at"],
+        "plan": room["plan"],
     }
 
 
@@ -114,8 +166,21 @@ async def join_room(body: JoinRoomRequest, request: Request):
     if room.get("locked"):
         raise HTTPException(status_code=403, detail="Room is locked by host")
 
+    limits = get_plan_limits(room.get("plan"))
+    now = int(time.time())
+    max_exp = int(room.get("max_expires_at", now + limits.max_lifetime_seconds))
+    remaining_lifetime = max_exp - now
+    if remaining_lifetime <= 0:
+        raise HTTPException(status_code=404, detail="Room expired")
+
     device_id = uuid.uuid4().hex
-    token = create_room_token(settings.app_secret, body.code, device_id, is_owner=False)
+    token = create_room_token(
+        settings.app_secret,
+        body.code,
+        device_id,
+        is_owner=False,
+        ttl=remaining_lifetime,
+    )
     return {
         "code": body.code,
         "token": token,
@@ -123,6 +188,8 @@ async def join_room(body: JoinRoomRequest, request: Request):
         "is_owner": False,
         "locked": room["locked"],
         "expires_at": room["expires_at"],
+        "max_expires_at": max_exp,
+        "plan": room.get("plan", "free"),
     }
 
 
@@ -140,13 +207,16 @@ async def toggle_lock(
         raise HTTPException(status_code=404, detail="Room expired")
 
     room["locked"] = body.locked
-    remaining_ttl = max(60, int(room["expires_at"] - time.time()))
-    await store.update_room(code, room, ttl=remaining_ttl)
+    remaining_ttl = max(1, int(room["expires_at"] - time.time()))
+    new_expiry = await store.update_room(code, room, ttl=remaining_ttl)
+    if new_expiry is None:
+        raise HTTPException(status_code=404, detail="Room expired")
+
     await manager.broadcast(
         code,
-        {"event": "ROOM_UPDATED", "locked": room["locked"], "expires_at": room["expires_at"]},
+        {"event": "ROOM_UPDATED", "locked": room["locked"], "expires_at": new_expiry},
     )
-    return {"locked": room["locked"], "expires_at": room["expires_at"]}
+    return {"locked": room["locked"], "expires_at": new_expiry}
 
 
 @app.post("/api/rooms/{code}/extend")
@@ -158,12 +228,24 @@ async def extend_room(
     if not room:
         raise HTTPException(status_code=404, detail="Room expired")
 
-    await store.update_room(code, room, ttl=ROOM_TTL_SECONDS)
+    limits = get_plan_limits(room.get("plan"))
+    now = int(time.time())
+    max_exp = int(room.get("max_expires_at", room.get("created_at", now) + limits.max_lifetime_seconds))
+    if room.get("expires_at", now) >= max_exp or max_exp - now <= 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Maximum session lifetime reached for this room.",
+        )
+
+    new_expiry = await store.update_room(code, room, ttl=limits.idle_ttl_seconds)
+    if new_expiry is None:
+        raise HTTPException(status_code=400, detail="Maximum session lifetime reached for this room.")
+
     await manager.broadcast(
         code,
-        {"event": "ROOM_UPDATED", "locked": room["locked"], "expires_at": room["expires_at"]},
+        {"event": "ROOM_UPDATED", "locked": room["locked"], "expires_at": new_expiry},
     )
-    return {"expires_at": room["expires_at"]}
+    return {"expires_at": new_expiry}
 
 
 @app.post("/api/rooms/{code}/upload-url")
@@ -176,7 +258,12 @@ async def request_upload_url(
     if not room:
         raise HTTPException(status_code=404, detail="Room expired")
 
-    if room.get("file_count", 0) >= MAX_FILES_PER_ROOM:
+    limits = get_plan_limits(room.get("plan"))
+    if body.size_bytes > limits.max_file_size_bytes:
+        max_mb = limits.max_file_size_bytes // (1024 * 1024)
+        raise HTTPException(status_code=400, detail=f"File exceeds {max_mb} MB limit for this session")
+
+    if room.get("file_count", 0) >= limits.max_files_per_room:
         raise HTTPException(status_code=400, detail="File limit reached for this session")
 
     safe_name = sanitize_filename(body.filename)
@@ -184,7 +271,10 @@ async def request_upload_url(
     signed = await asyncio.to_thread(storage.create_upload_url, object_key)
 
     room["file_count"] = room.get("file_count", 0) + 1
-    await store.update_room(code, room, ttl=ROOM_TTL_SECONDS)
+    new_expiry = await store.update_room(code, room, ttl=limits.idle_ttl_seconds)
+    if new_expiry is None:
+        raise HTTPException(status_code=404, detail="Room expired")
+
     return signed
 
 
@@ -242,6 +332,8 @@ async def room_websocket(websocket: WebSocket, code: str, token: str = Query(...
     )
     await manager.broadcast(code, {"event": "PRESENCE", "device_count": device_count})
 
+    drop_timestamps: deque[float] = deque()
+
     try:
         while True:
             data = await websocket.receive_json()
@@ -252,6 +344,16 @@ async def room_websocket(websocket: WebSocket, code: str, token: str = Query(...
                 continue
 
             if action == "drop":
+                now_mono = time.monotonic()
+                while drop_timestamps and now_mono - drop_timestamps[0] > WS_WINDOW_SECONDS:
+                    drop_timestamps.popleft()
+                if len(drop_timestamps) >= WS_MAX_DROPS_PER_WINDOW:
+                    await websocket.send_json(
+                        {"event": "RATE_LIMITED", "detail": "Slow down — too many drops."}
+                    )
+                    continue
+                drop_timestamps.append(now_mono)
+
                 active_room = await store.get_room(code)
                 if not active_room:
                     await websocket.send_json({"event": "ROOM_EXPIRED"})
@@ -284,8 +386,12 @@ async def room_websocket(websocket: WebSocket, code: str, token: str = Query(...
                     item["size_bytes"] = int(data.get("size_bytes", 0))
                     item["content_type"] = str(data.get("content_type", "application/octet-stream"))[:100]
 
-                await store.append_item(code, item)
-                new_expiry = int(time.time()) + ROOM_TTL_SECONDS
+                new_expiry = await store.append_item(code, item, active_room)
+                if new_expiry is None:
+                    await websocket.send_json({"event": "ROOM_EXPIRED"})
+                    await websocket.close(code=1000)
+                    break
+
                 await manager.broadcast(
                     code,
                     {"event": "ITEM_ADDED", "item": item, "expires_at": new_expiry},

@@ -3,11 +3,12 @@ import secrets
 import time
 from upstash_redis.asyncio import Redis
 
-ROOM_TTL_SECONDS = 900
-MAX_ITEMS_PER_ROOM = 30
-MAX_FILES_PER_ROOM = 10
+from app.config import get_plan_limits
+
 MAX_FAILED_JOINS = 5
-RATE_LIMIT_WINDOW_SECONDS = 300
+JOIN_RATE_LIMIT_WINDOW_SECONDS = 300
+MAX_ROOM_CREATES = 5
+CREATE_RATE_LIMIT_WINDOW_SECONDS = 600
 
 
 class RoomStore:
@@ -20,24 +21,30 @@ class RoomStore:
     def _items_key(self, code: str) -> str:
         return f"room:{code}:items"
 
-    def _rate_key(self, ip: str) -> str:
+    def _join_rate_key(self, ip: str) -> str:
         return f"rl:join:{ip}"
 
-    async def create_room(self, owner_id: str) -> dict:
+    def _create_rate_key(self, ip: str) -> str:
+        return f"rl:create:{ip}"
+
+    async def create_room(self, owner_id: str, plan: str = "free") -> dict:
+        limits = get_plan_limits(plan)
         now = int(time.time())
         meta = {
             "owner_id": owner_id,
+            "plan": plan,
             "locked": False,
             "file_count": 0,
             "created_at": now,
-            "expires_at": now + ROOM_TTL_SECONDS,
+            "expires_at": now + limits.idle_ttl_seconds,
+            "max_expires_at": now + limits.max_lifetime_seconds,
         }
         for _ in range(25):
             code = f"{secrets.randbelow(9000) + 1000}"
             claimed = await self.redis.set(
                 self._meta_key(code),
                 json.dumps(meta),
-                ex=ROOM_TTL_SECONDS,
+                ex=limits.idle_ttl_seconds,
                 nx=True,
             )
             if claimed:
@@ -50,18 +57,41 @@ class RoomStore:
             return None
         return json.loads(raw) if isinstance(raw, str) else raw
 
-    async def update_room(self, code: str, meta: dict, ttl: int = ROOM_TTL_SECONDS) -> None:
-        meta["expires_at"] = int(time.time()) + ttl
-        await self.redis.set(self._meta_key(code), json.dumps(meta), ex=ttl)
-        await self.redis.expire(self._items_key(code), ttl)
+    async def update_room(self, code: str, meta: dict, ttl: int | None = None) -> int | None:
+        limits = get_plan_limits(meta.get("plan"))
+        now = int(time.time())
+        max_exp = int(meta.get("max_expires_at", meta.get("created_at", now) + limits.max_lifetime_seconds))
+        remaining_max = max_exp - now
+        if remaining_max <= 0:
+            return None
 
-    async def append_item(self, code: str, item: dict) -> list[dict]:
+        requested_ttl = ttl if ttl is not None else limits.idle_ttl_seconds
+        effective_ttl = max(1, min(requested_ttl, remaining_max))
+        meta["expires_at"] = now + effective_ttl
+        meta["max_expires_at"] = max_exp
+
+        await self.redis.set(self._meta_key(code), json.dumps(meta), ex=effective_ttl)
+        await self.redis.expire(self._items_key(code), effective_ttl)
+        return meta["expires_at"]
+
+    async def append_item(self, code: str, item: dict, meta: dict) -> int | None:
+        limits = get_plan_limits(meta.get("plan"))
+        now = int(time.time())
+        max_exp = int(meta.get("max_expires_at", meta.get("created_at", now) + limits.max_lifetime_seconds))
+        remaining_max = max_exp - now
+        if remaining_max <= 0:
+            return None
+
+        effective_ttl = max(1, min(limits.idle_ttl_seconds, remaining_max))
+        meta["expires_at"] = now + effective_ttl
+        meta["max_expires_at"] = max_exp
+
         key = self._items_key(code)
         await self.redis.rpush(key, json.dumps(item))
-        await self.redis.ltrim(key, -MAX_ITEMS_PER_ROOM, -1)
-        await self.redis.expire(key, ROOM_TTL_SECONDS)
-        await self.redis.expire(self._meta_key(code), ROOM_TTL_SECONDS)
-        return await self.get_items(code)
+        await self.redis.ltrim(key, -limits.max_items_per_room, -1)
+        await self.redis.expire(key, effective_ttl)
+        await self.redis.set(self._meta_key(code), json.dumps(meta), ex=effective_ttl)
+        return meta["expires_at"]
 
     async def get_items(self, code: str) -> list[dict]:
         raw_items = await self.redis.lrange(self._items_key(code), 0, -1)
@@ -78,12 +108,23 @@ class RoomStore:
         return file_keys
 
     async def is_rate_limited(self, ip: str) -> bool:
-        count = await self.redis.get(self._rate_key(ip))
+        count = await self.redis.get(self._join_rate_key(ip))
         return int(count or 0) >= MAX_FAILED_JOINS
 
     async def record_failed_join(self, ip: str) -> int:
-        key = self._rate_key(ip)
+        key = self._join_rate_key(ip)
         count = await self.redis.incr(key)
         if count == 1:
-            await self.redis.expire(key, RATE_LIMIT_WINDOW_SECONDS)
+            await self.redis.expire(key, JOIN_RATE_LIMIT_WINDOW_SECONDS)
+        return count
+
+    async def is_create_rate_limited(self, ip: str) -> bool:
+        count = await self.redis.get(self._create_rate_key(ip))
+        return int(count or 0) >= MAX_ROOM_CREATES
+
+    async def record_room_create(self, ip: str) -> int:
+        key = self._create_rate_key(ip)
+        count = await self.redis.incr(key)
+        if count == 1:
+            await self.redis.expire(key, CREATE_RATE_LIMIT_WINDOW_SECONDS)
         return count

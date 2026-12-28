@@ -1,4 +1,38 @@
+from dataclasses import dataclass
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+@dataclass(frozen=True)
+class PlanLimits:
+    idle_ttl_seconds: int
+    max_lifetime_seconds: int
+    max_items_per_room: int
+    max_files_per_room: int
+    max_file_size_bytes: int
+
+
+PLAN_LIMITS: dict[str, PlanLimits] = {
+    "free": PlanLimits(
+        idle_ttl_seconds=900,
+        max_lifetime_seconds=7200,
+        max_items_per_room=30,
+        max_files_per_room=10,
+        max_file_size_bytes=15 * 1024 * 1024,
+    ),
+    "pro": PlanLimits(
+        idle_ttl_seconds=3600,
+        max_lifetime_seconds=86400,
+        max_items_per_room=150,
+        max_files_per_room=50,
+        max_file_size_bytes=100 * 1024 * 1024,
+    ),
+}
+
+ABSOLUTE_MAX_FILE_SIZE_BYTES = max(p.max_file_size_bytes for p in PLAN_LIMITS.values())
+
+
+def get_plan_limits(plan: str | None) -> PlanLimits:
+    return PLAN_LIMITS.get(plan or "free", PLAN_LIMITS["free"])
 
 
 class Settings(BaseSettings):
