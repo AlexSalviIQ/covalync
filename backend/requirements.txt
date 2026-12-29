@@ -3,3 +3,4 @@ upstash-redis>=1.10.0
 supabase>=2.23.2
 pydantic-settings>=2.6.0
 python-dotenv>=1.0.1
+uvicorn[standard]
