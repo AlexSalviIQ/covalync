@@ -8,6 +8,7 @@ import {
   Copy,
   Flame,
   Loader2,
+  Lock,
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
@@ -16,6 +17,8 @@ import type { RoomSession, ServerStatus } from "@/lib/types";
 interface PairingHomeProps {
   serverStatus: ServerStatus;
   session: RoomSession | null;
+  exportedKey: string | null;
+  fingerprint: string | null;
   origin: string;
   isCreating: boolean;
   isJoining: boolean;
@@ -29,26 +32,28 @@ interface PairingHomeProps {
 
 const FAQS = [
   {
-    q: "How do I send code or files from my phone to a college lab PC without logging in?",
-    a: "Open Covalync on the lab PC to get a 4-digit code and QR code, then scan it or enter the 4 digits on your phone. Both screens link directly in real time—no WhatsApp Web, email, or account needed.",
+    q: "Is Covalync really end-to-end encrypted?",
+    a: "Yes. Your browser creates a 256-bit AES-GCM key locally in RAM. Text, code, filenames, and file contents are encrypted before leaving your device. QR codes pass the key in the #k fragment (never sent to any server), and manual 4-digit pairing uses ECDH P-256 verified by a 4-emoji fingerprint.",
   },
   {
     q: "Are my files and code wiped after I leave the computer?",
-    a: "Yes. Clicking Burn Session deletes the room metadata from Redis, removes every uploaded file from storage, and wipes both open browsers immediately. Idle sessions also self-destruct after 15 minutes.",
+    a: "Yes. Clicking Burn wipes Redis, deletes all encrypted storage blobs, and clears connected browsers immediately. Idle rooms expire after 15 minutes (hard cap 1 hour) and expired files are purged automatically within ~60 seconds.",
   },
   {
     q: "Can another student guess my 4-digit code and peek inside?",
-    a: "Failed join guesses are IP rate-limited to block brute-force scans. Once your second device connects, toggle Lock Room in the top bar to block any third device from joining.",
+    a: "Failed join attempts are IP rate-limited. Once your second device connects, toggle Lock to block new devices—or click Kick Guests to revoke all guest tokens and lock the room instantly.",
   },
   {
     q: "What file types and sizes are supported?",
-    a: "You can drop text, multi-line code blocks, pasted screenshots (Ctrl+V), PDFs, archives, and source files up to 15 MB each, with up to 10 files per session.",
+    a: "Text, code blocks, pasted screenshots (Ctrl+V), PDFs, archives, and source files up to ~15 MB each (10 files per session).",
   },
 ];
 
 export default function PairingHome({
   serverStatus,
   session,
+  exportedKey,
+  fingerprint,
   origin,
   isCreating,
   isJoining,
@@ -63,40 +68,30 @@ export default function PairingHome({
   const [copiedCode, setCopiedCode] = useState(false);
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
-  const joinUrl = session && origin ? `${origin}/?join=${session.code}` : "";
+  const joinUrl =
+    session && origin
+      ? `${origin}/?join=${session.code}${exportedKey ? `#k=${exportedKey}` : ""}`
+      : "";
 
   function updateDigit(index: number, raw: string) {
     if (joinError) onClearJoinError();
     const cleaned = raw.replace(/\D/g, "");
-    if (!cleaned) {
-      const next = [...digits];
-      next[index] = "";
-      setDigits(next);
-      return;
-    }
     const next = [...digits];
-    next[index] = cleaned.slice(-1);
+    next[index] = cleaned ? cleaned.slice(-1) : "";
     setDigits(next);
-    if (index < 3) {
-      inputRefs.current[index + 1]?.focus();
-    }
+    if (cleaned && index < 3) inputRefs.current[index + 1]?.focus();
     const combined = next.join("");
-    if (combined.length === 4 && !next.includes("")) {
-      onJoinRoom(combined);
-    }
+    if (combined.length === 4 && !next.includes("")) onJoinRoom(combined);
   }
 
   function handleKeyDown(
     index: number,
     e: React.KeyboardEvent<HTMLInputElement>,
   ) {
-    if (e.key === "Backspace" && !digits[index] && index > 0) {
+    if (e.key === "Backspace" && !digits[index] && index > 0)
       inputRefs.current[index - 1]?.focus();
-    }
-    if (e.key === "Enter") {
-      const combined = digits.join("");
-      if (combined.length === 4) onJoinRoom(combined);
-    }
+    if (e.key === "Enter" && digits.join("").length === 4)
+      onJoinRoom(digits.join(""));
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLInputElement>) {
@@ -108,9 +103,7 @@ export default function PairingHome({
     e.preventDefault();
     if (joinError) onClearJoinError();
     const next = ["", "", "", ""];
-    for (let i = 0; i < pasted.length; i++) {
-      next[i] = pasted[i];
-    }
+    for (let i = 0; i < pasted.length; i++) next[i] = pasted[i];
     setDigits(next);
     inputRefs.current[Math.min(pasted.length, 3)]?.focus();
     if (pasted.length === 4) onJoinRoom(pasted);
@@ -165,12 +158,16 @@ export default function PairingHome({
 
       <main className="mx-auto flex max-w-5xl flex-col px-4 py-10 md:min-h-[calc(100vh-4rem)] md:justify-center">
         <div className="mb-8 text-center">
+          <div className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
+            <Lock className="h-3 w-3" />
+            End-to-End Encrypted · AES-256-GCM
+          </div>
           <h1 className="text-3xl font-semibold tracking-tight text-zinc-50 md:text-4xl">
             Two-way lab clipboard. Zero login.
           </h1>
           <p className="mt-2.5 text-sm text-zinc-400 md:text-base">
-            Pair your phone and any public PC with a 4-digit code. Auto-wipes in
-            15 minutes or on Burn.
+            Pair your phone and any public PC with a 4-digit code. Encrypted in
+            your browser, auto-wiped in 15m idle (1h max) or on Burn.
           </p>
         </div>
 
@@ -210,15 +207,20 @@ export default function PairingHome({
                         <Copy className="h-5 w-5 text-zinc-500 group-hover:text-zinc-300" />
                       )}
                     </button>
-                    <p className="mt-3 flex items-center gap-2 text-xs text-zinc-400">
+                    {fingerprint && (
+                      <p className="mt-2.5 inline-flex items-center gap-1.5 rounded-md border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300">
+                        <Lock className="h-3 w-3" />
+                        <span>Key ID: {fingerprint}</span>
+                      </p>
+                    )}
+                    <p className="mt-2.5 flex items-center gap-2 text-xs text-zinc-400">
                       <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                      Waiting for phone to join...
+                      Waiting for second device to join...
                     </p>
                   </div>
-
                   {joinUrl && (
                     <div className="rounded-xl bg-white p-2.5 shadow-sm">
-                      <QRCodeSVG value={joinUrl} size={116} level="M" />
+                      <QRCodeSVG value={joinUrl} size={124} level="M" />
                     </div>
                   )}
                 </div>
@@ -227,19 +229,19 @@ export default function PairingHome({
                   {isCreating ? (
                     <div className="flex items-center gap-2 text-sm text-zinc-300">
                       <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
-                      Generating 4-digit session...
+                      Generating encrypted 4-digit session...
                     </div>
                   ) : (
                     <>
                       <p className="text-sm text-zinc-400">
-                        Create a live room and pair your phone or second screen
-                        instantly.
+                        Create an end-to-end encrypted room and pair your phone
+                        or lab PC in seconds.
                       </p>
                       <button
                         onClick={onCreateRoom}
                         className="mt-4 inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400"
                       >
-                        Start Session Here
+                        Create Encrypted Room
                         <ArrowRight className="h-4 w-4" />
                       </button>
                     </>
@@ -325,11 +327,11 @@ export default function PairingHome({
         <div className="mt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs text-zinc-500">
           <span className="inline-flex items-center gap-1.5">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-500/80" />
-            IP rate-limited pairing
+            Zero-knowledge AES-256-GCM
           </span>
           <span>15 MB max file size</span>
-          <span>Room lock after pairing</span>
-          <span>1-click Burn wipe</span>
+          <span>1-hour max room cap</span>
+          <span>Host lock &amp; guest kick</span>
         </div>
       </main>
 

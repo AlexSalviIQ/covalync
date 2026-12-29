@@ -17,7 +17,11 @@ class StorageProvider(ABC):
         pass
 
     @abstractmethod
-    def cleanup_expired_files(self, max_age_seconds: int = 7200) -> int:
+    def delete_room_files(self, code: str) -> int:
+        pass
+
+    @abstractmethod
+    def cleanup_expired_files(self, max_age_seconds: int = 3600) -> int:
         pass
 
 
@@ -47,6 +51,18 @@ class SupabaseStorageProvider(StorageProvider):
             return
         self.client.storage.from_(self.bucket).remove(object_keys)
 
+    def delete_room_files(self, code: str) -> int:
+        bucket = self.client.storage.from_(self.bucket)
+        entries = bucket.list(code, {"limit": 1000}) or []
+        keys = [
+            f"{code}/{entry['name']}"
+            for entry in entries
+            if entry.get("name") and entry.get("id")
+        ]
+        for i in range(0, len(keys), 100):
+            self.delete_files(keys[i : i + 100])
+        return len(keys)
+
     def _is_expired(self, raw_timestamp: str | None, cutoff: datetime) -> bool:
         if not raw_timestamp:
             return False
@@ -56,7 +72,7 @@ class SupabaseStorageProvider(StorageProvider):
         except ValueError:
             return False
 
-    def cleanup_expired_files(self, max_age_seconds: int = 7200) -> int:
+    def cleanup_expired_files(self, max_age_seconds: int = 3600) -> int:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)
         bucket = self.client.storage.from_(self.bucket)
         root_entries = bucket.list(options={"limit": 1000}) or []

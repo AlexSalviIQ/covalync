@@ -9,15 +9,17 @@ class PlanLimits:
     max_items_per_room: int
     max_files_per_room: int
     max_file_size_bytes: int
+    max_devices_per_room: int
 
 
 PLAN_LIMITS: dict[str, PlanLimits] = {
     "free": PlanLimits(
         idle_ttl_seconds=900,
-        max_lifetime_seconds=7200,
+        max_lifetime_seconds=3600,
         max_items_per_room=30,
         max_files_per_room=10,
         max_file_size_bytes=15 * 1024 * 1024,
+        max_devices_per_room=10,
     ),
     "pro": PlanLimits(
         idle_ttl_seconds=3600,
@@ -25,6 +27,7 @@ PLAN_LIMITS: dict[str, PlanLimits] = {
         max_items_per_room=150,
         max_files_per_room=50,
         max_file_size_bytes=100 * 1024 * 1024,
+        max_devices_per_room=50,
     ),
 }
 
@@ -38,6 +41,7 @@ def get_plan_limits(plan: str | None) -> PlanLimits:
 class Settings(BaseSettings):
     app_secret: str
     frontend_origin: str = "http://localhost:3000"
+    trust_proxy: bool = False
     upstash_redis_rest_url: str
     upstash_redis_rest_token: str
     supabase_url: str

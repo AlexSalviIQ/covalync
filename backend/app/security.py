@@ -19,40 +19,49 @@ def create_room_token(
     code: str,
     device_id: str,
     is_owner: bool,
-    ttl: int = 7200,
+    ttl: int = 3600,
+    token_version: int = 1,
 ) -> str:
     payload = {
         "code": code,
         "device_id": device_id,
         "is_owner": is_owner,
+        "ver": token_version,
         "exp": int(time.time()) + ttl,
     }
-    encoded_payload = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    signature = hmac.new(
-        secret.encode("utf-8"),
-        encoded_payload.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return f"{encoded_payload}.{_b64_encode(signature)}"
+    encoded = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
+    return f"{encoded}.{_b64_encode(sig)}"
 
 
 def verify_room_token(secret: str, token: str, expected_code: str) -> dict | None:
     try:
-        encoded_payload, encoded_sig = token.split(".", 1)
-        expected_sig = _b64_encode(
-            hmac.new(
-                secret.encode("utf-8"),
-                encoded_payload.encode("utf-8"),
-                hashlib.sha256,
-            ).digest()
-        )
-        if not hmac.compare_digest(encoded_sig, expected_sig):
-            return None
-        payload = json.loads(_b64_decode(encoded_payload).decode("utf-8"))
-        if payload.get("code") != expected_code:
-            return None
-        if int(payload.get("exp", 0)) < int(time.time()):
-            return None
-        return payload
+        encoded, sig_b64 = token.split(".", 1)
+    except ValueError:
+        return None
+
+    expected_sig = hmac.new(
+        secret.encode("utf-8"),
+        encoded.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+
+    try:
+        provided_sig = _b64_decode(sig_b64)
     except Exception:
         return None
+
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        return None
+
+    try:
+        payload = json.loads(_b64_decode(encoded).decode("utf-8"))
+    except Exception:
+        return None
+
+    if payload.get("code") != expected_code:
+        return None
+    if int(payload.get("exp", 0)) < int(time.time()):
+        return None
+
+    return payload
